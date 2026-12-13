@@ -57,6 +57,7 @@
     "pretest": "prisma generate --schema=test/prisma/schema.prisma && npm run tsc && npm run gen:manifest:check",
     "test": "eslint . && vitest run",
     "test:distributed": "cross-env DISTRIBUTED=true npm test",
+    "test:shared-fetch": "cross-env SHARED_FETCH=true npm test",
     "test:ci": "npm run cover && cross-env DISTRIBUTED=true npm run cover && npm run test:pglite",
     "test:cockroachdb": "cross-env DB_TYPE=cockroachdb COCKROACH_HOST=localhost npm test -- test/distributedDatabaseTest.ts",
     "test:cockroachdb:migrations": "cross-env DB_TYPE=cockroachdb COCKROACH_HOST=localhost npm test -- test/migrationTest.ts",

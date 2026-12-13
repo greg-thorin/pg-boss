@@ -2,8 +2,25 @@ import { beforeAll, beforeEach, afterEach, expect } from 'vitest'
 import * as helper from './testHelper.ts'
 import { assertTruthy } from './testHelper.ts'
 import type { ResolvedConstructorOptions } from '../src/types.ts'
-import type { PgBoss } from '../src/index.ts'
+import { PgBoss } from '../src/index.ts'
 import crypto from 'node:crypto'
+
+// SHARED_FETCH=true runs the suite with sharedFetch on for every work() call that does not set it.
+// SHARED_FETCH=always also runs a work() call at localConcurrency 1 through the shared fetch.
+const sharedFetch = process.env.SHARED_FETCH === 'true' || process.env.SHARED_FETCH === 'always'
+
+if (sharedFetch) {
+  const work = PgBoss.prototype.work as (this: PgBoss, ...args: any[]) => Promise<string>
+
+  PgBoss.prototype.work = function (this: PgBoss, name: string, ...args: any[]) {
+    if (args.length === 1) return work.call(this, name, { sharedFetch: true }, args[0])
+
+    const [options, ...rest] = args
+    const forced = options && typeof options === 'object' && !Array.isArray(options) ? { sharedFetch: true, ...options } : options
+
+    return work.call(this, name, forced, ...rest)
+  } as PgBoss['work']
+}
 
 export interface TestContext {
   boss?: PgBoss
@@ -53,6 +70,7 @@ beforeEach(async (context) => {
   await helper.dropSchema(config.schema)
 
   ctx.bossConfig = config as ResolvedConstructorOptions & { schema: string }
+  if (process.env.SHARED_FETCH === 'always') ctx.bossConfig.__test__share_single_worker = true
   ctx.schema = config.schema
   ctx.boss = undefined
 })
