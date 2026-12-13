@@ -146,6 +146,10 @@ By default, a worker fetches 1 job every 2 seconds.
   })
   ```
 
+* **sharedFetch**, bool, *(default=false)*
+
+  The `localConcurrency` workers of this call share one fetch instead of polling on their own. Workers that are free at the same time are served by one statement that claims up to `batchSize` jobs for each of them. See [Shared fetch](#shared-fetch). Has no effect when `localConcurrency` is 1.
+
 * **localGroupConcurrency**, int | object
 
   Limits how many jobs from the same group run at once **in the current Node.js process**. pg-boss counts them in memory, with no database queries.
@@ -293,6 +297,30 @@ A job sent without a [`group`](./jobs.md#send-name-data-options) shares the queu
 - A group whose waiting jobs are all scheduled for later still costs a fetch a read of those jobs. Many such groups make each fetch slower.
 - When part of a fetch fails after it claimed jobs, the fetch returns those jobs and emits the error as an `error` event.
 - Right after an upgrade, fetches claim in strict order until the upgrade's background work finishes.
+
+#### Shared fetch
+
+Each worker of a `work()` call polls on its own by default. With `localConcurrency: 5`, an idle queue costs 5 fetches every polling interval in each process, and a LISTEN/NOTIFY wakeup sends all 5 workers to fetch, usually for one job. With `sharedFetch: true`, the workers of one call share their fetches:
+
+```js
+await boss.work('email-welcome', { localConcurrency: 5, sharedFetch: true }, async ([job]) => {
+  await sendEmail(job.data)
+})
+```
+
+A worker still asks for jobs when it is free and due, as it would on its own. Workers that ask at the same time are served together. One statement claims up to `batchSize` jobs for each of them and hands each worker its batch as soon as the statement returns. A worker that is running a handler is never fetched for. A job is claimed only for a worker that starts it at once.
+
+Workers served by the same statement are due again at the same time, and they sleep on one timer. An idle queue costs one fetch per polling interval in each process. A wakeup costs one fetch for every worker it wakes. A backlog drains at the same pace as without the option, with one fetch per polling interval where it took one per worker.
+
+What changes:
+
+- A worker that becomes free while a shared fetch is running waits for it, and joins the next one.
+- A worker's polling interval counts from the start of the statement that served it.
+- On a `singleton` or `stately` queue, and with `groupConcurrency`, one statement can claim fewer jobs than it asked for while more are waiting, because it claims one job per key and only up to each group's limit. Another statement then claims for the workers still waiting. When the queue has run short, that second statement finds nothing.
+- With `localGroupConcurrency`, which only this process counts, the waiting workers are served one statement at a time. Each statement sees the jobs claimed before it, and the first one that finds nothing ends the round. A job is never claimed past a group's local limit and then restored.
+- When a statement hits a key that another process claimed at the same moment, it claims nothing. The rest of that round claims for one worker at a time, as separate workers would.
+
+Several processes on one queue each run their own shared fetch.
 
 **Handler function**
 

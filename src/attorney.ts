@@ -467,6 +467,7 @@ function checkWorkArgs (name: string, args: any[]): {
   assert(!('priority' in options) || typeof options.priority === 'boolean', 'priority must be a boolean')
   assert(!('localConcurrency' in options) || (Number.isInteger(options.localConcurrency) && options.localConcurrency >= 1), 'localConcurrency must be an integer >= 1')
   assert(!('perJobResults' in options) || typeof options.perJobResults === 'boolean', 'perJobResults must be a boolean')
+  assert(!('sharedFetch' in options) || typeof options.sharedFetch === 'boolean', 'sharedFetch must be a boolean')
   assert(!('transactional' in options) || typeof options.transactional === 'boolean', 'transactional must be a boolean')
   validatePriorityRangeConfig(options)
   validateGroupConcurrencyConfig(options)

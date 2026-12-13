@@ -1,6 +1,15 @@
 import { type AbortablePromise, clockDelay } from './tools.ts'
 import type * as types from './types.ts'
 
+// What a worker needs from the shared fetch of its work() call (see Dispatcher).
+export interface WorkerPacer {
+  // When the statement that served this worker's last fetch began.
+  startedAt (workerId: string): number | undefined
+  // Resolves at dueAt. Workers that pass the same dueAt share one timer.
+  delay (dueAt: number): AbortablePromise<void>
+  forget (workerId: string): void
+}
+
 // A worker sleeps only when more than this is left of its interval. A shorter wait re-fetches at once.
 const MIN_SLEEP_MS = 100
 
@@ -22,6 +31,7 @@ interface WorkerOptions<T> {
   onFetch: (jobs: types.Job<T>[]) => Promise<void>
   onError: (err: any) => void
   clock: types.Clock
+  pacer?: WorkerPacer
 }
 
 class Worker<T = unknown> {
@@ -35,6 +45,7 @@ class Worker<T = unknown> {
   readonly resolveInterval: (lastFetchCount: number) => number
   readonly getNextDeferredDelay?: () => Promise<number | null>
   readonly clock: types.Clock
+  readonly pacer?: WorkerPacer
 
   jobs: types.Job<T>[] = []
   createdOn: number
@@ -67,8 +78,9 @@ class Worker<T = unknown> {
   private beenNotified = false
   private runPromise: Promise<void> | null = null
 
-  constructor ({ id, workId, name, options, resolveInterval, getNextDeferredDelay, fetch, onFetch, onError, clock }: WorkerOptions<T>) {
+  constructor ({ id, workId, name, options, resolveInterval, getNextDeferredDelay, fetch, onFetch, onError, clock, pacer }: WorkerOptions<T>) {
     this.clock = clock
+    this.pacer = pacer
     this.createdOn = clock.now()
     this.id = id
     this.workId = workId
@@ -92,7 +104,7 @@ class Worker<T = unknown> {
       // Round timing is wall-clock, not this.clock: a test clock can jump backwards mid-round, and
       // the negative duration would then stretch the poll delay by the same amount. Job timestamps
       // below still read this.clock.
-      const started = Date.now()
+      let started = Date.now()
 
       // Number of jobs the last fetch returned; stays 0 on error so a failed fetch backs
       // off to normal polling instead of hot-looping in burst mode.
@@ -125,6 +137,10 @@ class Worker<T = unknown> {
         this.reportError(err, `Queue: ${this.name}, Worker: ${this.id}`)
       }
 
+      // A shared fetch can begin after this worker asked for it. Timing the round from that
+      // statement gives every worker it served the same due time, and with it one shared timer.
+      started = this.pacer?.startedAt(this.id) ?? started
+
       if (fetched && !this.stopping && !this.beenNotified && this.getNextDeferredDelay && (this.resolveInterval(fetchedCount) - (Date.now() - started)) > MIN_SLEEP_MS) {
         try {
           nextDueDelay = await this.getNextDeferredDelay()
@@ -149,7 +165,9 @@ class Worker<T = unknown> {
           this.scheduleDeferredWakeup(nextDueDelay)
         }
 
-        this.loopDelayPromise = clockDelay(this.clock, remaining)
+        this.loopDelayPromise = this.pacer
+          ? this.pacer.delay(started + interval)
+          : clockDelay(this.clock, remaining)
         await this.loopDelayPromise
         this.loopDelayPromise = null
       }

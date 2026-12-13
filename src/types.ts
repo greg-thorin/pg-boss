@@ -638,6 +638,8 @@ export interface ConstructorOptions extends DatabaseOptions, SchedulingOptions, 
   /** @internal */
   __test__throw_worker?: boolean;
   /** @internal */
+  __test__share_single_worker?: boolean;
+  /** @internal */
   __test__throw_bam?: string;
   /** @internal */
   __test__bypass_bam_interval_check?: boolean;
@@ -1267,9 +1269,17 @@ export interface JobFetchOptions {
 export interface WorkConcurrencyOptions {
   /**
    * Number of workers to spawn for this queue (per-node).
-   * Each worker polls and processes jobs independently.
+   * Each worker polls and processes jobs independently, unless `sharedFetch` is set.
    */
   localConcurrency?: number;
+  /**
+   * Share one fetch between the `localConcurrency` workers of this call. Workers that are free at
+   * the same time are served by one statement that claims up to `batchSize` jobs for each of them.
+   * No effect when `localConcurrency` is 1.
+   * @default false
+   * @see https://pgboss.io/api/workers#shared-fetch
+   */
+  sharedFetch?: boolean;
   /**
    * Limit concurrent jobs per group within this node (in-memory tracking).
    * No database overhead. Does not coordinate across nodes.

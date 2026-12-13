@@ -30,7 +30,7 @@ const RECORDED_OPTIONS = [
 const RECORDED_WORK_OPTIONS = [
   'includeMetadata', 'ignoreStartAfter', 'minPriority', 'maxPriority', 'localGroupConcurrency', 'groupConcurrency',
   'heartbeatRefreshSeconds', 'perJobResults', 'transactional', 'transactionTimeoutSeconds', 'notifyPollingIntervalSeconds',
-  'burstWhenReadyExceeds', 'burstWhenBatchFull'
+  'burstWhenReadyExceeds', 'burstWhenBatchFull', 'sharedFetch'
 ] as const satisfies ReadonlyArray<keyof types.WorkOptions>
 
 // Keeps this PgBoss object's row in the instance table: registered at start(), refreshed on its own

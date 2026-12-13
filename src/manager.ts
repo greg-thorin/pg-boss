@@ -15,6 +15,7 @@ import * as timekeeper from './timekeeper.ts'
 import { delay, isConnectionError, resolveWithinSeconds } from './tools.ts'
 import * as types from './types.ts'
 import Worker from './worker.ts'
+import Dispatcher, { copyError } from './dispatcher.ts'
 import { JobSpy, type JobSpyInterface } from './spy.ts'
 import { persistWarning } from './warning.ts'
 import Telemetry, { type TraceCarrier } from './telemetry.ts'
@@ -409,11 +410,21 @@ class Manager extends EventEmitter implements types.EventsMixin {
     return config.default
   }
 
-  #getGroupsAtLocalCapacity (queueName: string): string[] {
+  // `handedOut` counts as active too: jobs a shared fetch round gave to workers that have not
+  // started them yet.
+  #getGroupsAtLocalCapacity (queueName: string, handedOut: readonly types.Job<unknown>[] = []): string[] {
     const config = this.#localGroupConfig.get(queueName)
     if (!config) return []
 
-    const queueGroups = this.#localGroupActive.get(queueName)
+    let queueGroups = this.#localGroupActive.get(queueName)
+
+    if (handedOut.some(job => job.groupId)) {
+      queueGroups = new Map(queueGroups)
+      for (const job of handedOut) {
+        if (job.groupId) queueGroups.set(job.groupId, (queueGroups.get(job.groupId) ?? 0) + 1)
+      }
+    }
+
     if (!queueGroups) return []
 
     // Only exclude a group from fetching when it has no remaining capacity for
@@ -1454,6 +1465,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       perJobResults = false,
       transactional = false,
       transactionTimeoutSeconds,
+      sharedFetch = false,
     } = options
 
     // Capability check rather than a check for the built-in pool, so a db adapter that implements
@@ -1514,7 +1526,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       return isNotifyActive() ? notifyInterval : interval
     }
 
-    const getNextDeferredDelay = async (): Promise<number | null> => {
+    const lookUpNextDeferredDelay = async (): Promise<number | null> => {
       if (!isNotifyActive()) return null
 
       const { table } = this.queues![name]
@@ -1523,16 +1535,48 @@ class Manager extends EventEmitter implements types.EventsMixin {
       return raw == null ? null : Number(raw)
     }
 
+    // `handedOut`: jobs a shared fetch round gave to workers that have not started them yet.
+    const fetchJobs = (limit: number, onCollision?: () => void, handedOut: readonly types.Job<ReqData>[] = []) => {
+      const ignoreGroups = localGroupConcurrency != null
+        ? this.#getGroupsAtLocalCapacity(name, handedOut)
+        : undefined
+      const localGroups = localGroupConcurrency != null
+        ? { maxLimit: this.#localGroupMaxLimit.get(name)!, active: this.#localGroupActive.get(name) }
+        : undefined
+      return this.#fetch<ReqData>(name, { batchSize: limit, includeMetadata, priority, orderByCreatedOn, groupConcurrency, ignoreGroups, minPriority, maxPriority }, localGroups, 1, onCollision)
+    }
+
+    const dispatcher = sharedFetch && (localConcurrency > 1 || this.config.__test__share_single_worker)
+      ? new Dispatcher<ReqData>({
+        batchSize,
+        clock: this.config.clock,
+        fetch: fetchJobs,
+        mode: () => {
+          if (localGroupConcurrency != null) return 'one'
+          const policy = this.queues?.[name]?.policy
+          return groupConcurrency != null || policy === plans.QUEUE_POLICIES.singleton || policy === plans.QUEUE_POLICIES.stately
+            ? 'sweep'
+            : 'together'
+        },
+        isStopping: (workerId) => this.workers.get(workerId)?.stopping ?? true
+      })
+      : null
+
+    // The workers a shared fetch round served look up the next deferred job at the same moment. They
+    // share one lookup in flight, and each gets its own copy of a failure to report.
+    let deferredLookup: Promise<number | null> | null = null
+
+    const getNextDeferredDelay = dispatcher
+      ? () => {
+          deferredLookup ??= lookUpNextDeferredDelay().finally(() => { deferredLookup = null })
+          return deferredLookup.catch(err => { throw copyError(err) })
+        }
+      : lookUpNextDeferredDelay
+
     const createWorker = (workerId: string, workId: string) => {
-      const fetch = () => {
-        const ignoreGroups = localGroupConcurrency != null
-          ? this.#getGroupsAtLocalCapacity(name)
-          : undefined
-        const localGroups = localGroupConcurrency != null
-          ? { maxLimit: this.#localGroupMaxLimit.get(name)!, active: this.#localGroupActive.get(name) }
-          : undefined
-        return this.#fetch<ReqData>(name, { batchSize, includeMetadata, priority, orderByCreatedOn, groupConcurrency, ignoreGroups, minPriority, maxPriority }, localGroups)
-      }
+      const fetch = dispatcher
+        ? () => dispatcher.request(workerId)
+        : () => fetchJobs(batchSize)
 
       // Counted here rather than on fetch: jobs past localGroupConcurrency are restored, not delivered.
       // A handler that outran its timeout holds the worker after the span ends (see #processJobs).
@@ -1630,7 +1674,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         }
       }
 
-      return new Worker<ReqData>({ id: workerId, workId, name, options, resolveInterval, getNextDeferredDelay, fetch: fetchForDrain, onFetch: onFetchForDrain, onError, clock: this.config.clock })
+      return new Worker<ReqData>({ id: workerId, workId, name, options, resolveInterval, getNextDeferredDelay, fetch: fetchForDrain, onFetch: onFetchForDrain, onError, clock: this.config.clock, pacer: dispatcher ?? undefined })
     }
 
     // Spawn workers based on localConcurrency setting
@@ -1641,6 +1685,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
       this.addWorker(worker)
       worker.start()
     }
+
+    dispatcher?.flush()
 
     return firstWorkerId
   }
@@ -1708,6 +1754,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   private removeWorker (worker: Worker<any>) {
     this.workers.delete(worker.id)
+    worker.pacer?.forget(worker.id)
     this.#drainIdle.delete(worker.id)
     this.#checkDrained()
   }
@@ -2638,7 +2685,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   // `localGroups` comes from a worker with localGroupConcurrency. It carries the worker's highest local
   // limit and the jobs the worker holds per group. The group hop needs both, and the database cannot count them.
-  async #fetch<T> (name: string, options: types.FetchOptions, localGroups?: LocalGroups, attempt = 1): Promise<types.Job<T>[]> {
+  //
+  // `onCollision` is called when a statement claimed nothing because of a unique violation (see
+  // #runFetch). A shared fetch reads it to tell that apart from an empty queue.
+  async #fetch<T> (name: string, options: types.FetchOptions, localGroups?: LocalGroups, attempt = 1, onCollision?: () => void): Promise<types.Job<T>[]> {
     this.#warnDeprecatedFetchOptions(options)
 
     const db = this.assertDb(options)
@@ -2662,8 +2712,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
       (options.groupConcurrency != null || (options.ignoreGroups?.length ?? 0) > 0)
 
     let rows = grouped
-      ? await this.#fetchGrouped(db, fetchOptions, localGroups)
-      : await this.#runFetch(db, plans.fetchNextJob(fetchOptions, this.config.noSkipLocked))
+      ? await this.#fetchGrouped(db, fetchOptions, localGroups, onCollision)
+      : await this.#runFetch(db, plans.fetchNextJob(fetchOptions, this.config.noSkipLocked), onCollision)
 
     // The fetch statement cannot see a concurrent claim until it commits. This count runs after
     // ours committed, so of two racing fetches at least the later count sees both and gives back,
@@ -2691,7 +2741,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         // Not inside the caller's db: the jobs just given back are its own, so it would claim them again.
         if (rows.length === 0 && attempt < 3 && !options.db) {
           await delay(Math.random() * 50)
-          return this.#fetch(name, options, localGroups, attempt + 1)
+          return this.#fetch(name, options, localGroups, attempt + 1, onCollision)
         }
 
         // Every racing fetch may have given its jobs back. Restoring them sends no NOTIFY.
@@ -2723,7 +2773,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     return this.#numericJobFields(rows) as types.Job<T>[]
   }
 
-  async #runFetch (db: types.IDatabase, query: plans.SqlQuery): Promise<any[]> {
+  async #runFetch (db: types.IDatabase, query: plans.SqlQuery, onCollision?: () => void): Promise<any[]> {
     try {
       const result = await db.executeSql(query.text, query.values)
       return result?.rows || []
@@ -2734,6 +2784,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       // it turned every failed fetch into a silent [] with no error event, indistinguishable from an
       // empty queue. Rethrowing routes it to the worker's onError (emits `error`) or to a direct caller.
       if (err?.code !== '23505') throw err
+      onCollision?.()
       return []
     }
   }
@@ -2747,12 +2798,12 @@ class Manager extends EventEmitter implements types.EventsMixin {
    * the next short fetch. It also runs whenever the window fell short for another reason, or
    * job_i18 is not valid yet on this table.
    */
-  async #fetchGrouped (db: types.IDatabase, options: plans.FetchJobOptions, localGroups?: LocalGroups): Promise<any[]> {
+  async #fetchGrouped (db: types.IDatabase, options: plans.FetchJobOptions, localGroups?: LocalGroups, onCollision?: () => void): Promise<any[]> {
     const { limit } = options
     const noSkipLocked = this.config.noSkipLocked === true
     const windowSize = Math.max(GROUP_FETCH_MIN_WINDOW, 4 * limit)
 
-    const first = await this.#runFetch(db, plans.fetchGroupWindow(options, noSkipLocked, windowSize))
+    const first = await this.#runFetch(db, plans.fetchGroupWindow(options, noSkipLocked, windowSize), onCollision)
     const status = first[0] && { ...first[0] }
     const jobs = withoutStatusColumns(first, ['__locked', '__read', '__filtered', '__index_ready'])
 
@@ -2779,7 +2830,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
 
     try {
-      return jobs.concat(await this.#fetchGroupedRest(db, rest, status, local))
+      return jobs.concat(await this.#fetchGroupedRest(db, rest, status, local, onCollision))
     } catch (err) {
       if (!jobs.length) throw err
 
@@ -2795,7 +2846,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   }
 
   // Runs the second statement of a group fetch. That is the group hop, or today's full scan.
-  async #fetchGroupedRest (db: types.IDatabase, rest: plans.FetchJobOptions, status: any, local: Pick<plans.GroupHopOptions, 'localMaxLimit' | 'localActive'>): Promise<any[]> {
+  async #fetchGroupedRest (db: types.IDatabase, rest: plans.FetchJobOptions, status: any, local: Pick<plans.GroupHopOptions, 'localMaxLimit' | 'localActive'>, onCollision?: () => void): Promise<any[]> {
     const { name } = rest
     const noSkipLocked = this.config.noSkipLocked === true
     const now = this.config.clock.now()
@@ -2807,7 +2858,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       // Set before the scan runs. Concurrent fetches in this process then take the hop, and a scan
       // that keeps failing runs at most once a minute.
       this.#groupFullScanAt.set(scanKey, now)
-      const rows = await this.#runFetch(db, plans.fetchNextJob(rest, noSkipLocked))
+      const rows = await this.#runFetch(db, plans.fetchNextJob(rest, noSkipLocked), onCollision)
 
       // More ungrouped jobs can wait behind the one claimed. The hop never reads them.
       if (rows.some(row => row.groupId == null)) this.#groupFullScanAt.delete(scanKey)
@@ -2816,7 +2867,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
 
     const cursor = this.#groupHopCursors.get(name) ?? null
-    const rows = await this.#runFetch(db, plans.fetchGroupHop(rest, noSkipLocked, { cursor, maxGroups: GROUP_FETCH_MAX_GROUPS, maxVisits: GROUP_FETCH_MAX_VISITS, ...local }))
+    const rows = await this.#runFetch(db, plans.fetchGroupHop(rest, noSkipLocked, { cursor, maxGroups: GROUP_FETCH_MAX_GROUPS, maxVisits: GROUP_FETCH_MAX_VISITS, ...local }), onCollision)
     const nextCursor = rows[0]?.__cursor
 
     if (nextCursor != null) this.#groupHopCursors.set(name, nextCursor)
