@@ -345,7 +345,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   #drainIdle: Map<string, number>
   #batchSeq: number
   // Workers a queue wake-up sent to fetch. One that comes back with a full batch passes the wake-up
-  // to the next waiting worker of its work() call. See #wakeOnePerWork().
+  // on to its work() call. See #wake().
   #wokenByNotify: Set<string>
 
   constructor (db: types.IDatabase, config: types.ResolvedConstructorOptions, instanceId: string = randomUUID()) {
@@ -1622,7 +1622,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         const epoch = this.#drainEpoch
         const woken = this.#wokenByNotify.delete(workerId)
         const jobs = await fetch()
-        if (woken && jobs.length >= batchSize) this.#wakeWaiting(workId)
+        if (woken && jobs.length >= batchSize) this.#wake(workId)
         if (jobs.length) this.#drainIdle.delete(workerId)
         else this.#markDrainIdle(workerId, epoch)
         return jobs
@@ -1966,8 +1966,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
   }
 
   // Wake the workers on a queue so they fetch now instead of waiting out their poll delay (see
-  // #wakeOnePerWork), or bring their deferred wake-up timers forward when the payload carries a
-  // relative delay (`name|ms`).
+  // #wake), or bring their deferred wake-up timers forward when the payload carries a relative
+  // delay (`name|ms`).
   notifyQueue (payload: string): void {
     const sep = payload.indexOf('|')
     const name = sep === -1 ? payload : payload.slice(0, sep)
@@ -1975,7 +1975,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const workers = this.getWorkers().filter(worker => worker.name === name)
 
     if (delayMs === null) {
-      this.#wakeOnePerWork(workers)
+      for (const workId of new Set(workers.map(worker => worker.workId))) this.#wake(workId)
       return
     }
 
@@ -1984,37 +1984,29 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
   }
 
-  // Gap recovery: after the listener (re)connects, notifications emitted during the
-  // outage were missed, so force the workers on a notify-enabled queue to fetch once.
+  // Gap recovery: after the listener (re)connects, notifications sent during the outage were
+  // missed, so wake each work() call on a notify-enabled queue to fetch once.
   forceFetchLnWorkers (): void {
-    this.#wakeOnePerWork(this.getWorkers().filter(worker => this.queues?.[worker.name]?.notify))
+    const workers = this.getWorkers().filter(worker => this.queues?.[worker.name]?.notify)
+
+    for (const workId of new Set(workers.map(worker => worker.workId))) this.#wake(workId)
   }
 
-  // Wakes one waiting worker of each work() call rather than all localConcurrency of them, which
-  // would send one fetch per worker for what is often a single job. The woken worker wakes the next
-  // one only if its fetch came back full, so a backlog still reaches every worker. A work() call
-  // with no worker waiting has all of them fetch again as soon as their batch is done.
-  #wakeOnePerWork (workers: Worker<any>[]): void {
-    const workIds = new Set(workers.map(worker => worker.workId))
+  // Wakes one waiting worker of a work() call, rather than all localConcurrency of them for what is
+  // often a single job. If its fetch comes back full it wakes the call again, so a backlog still
+  // reaches every worker. With none waiting, every worker of the call fetches again as soon as its
+  // batch is done.
+  #wake (workId: string): void {
+    const workers = this.getWorkers().filter(worker => worker.workId === workId)
+    const waiting = workers.find(worker => worker.waiting)
 
-    for (const workId of workIds) {
-      if (this.#wakeWaiting(workId)) continue
-
-      for (const worker of workers) {
-        if (worker.workId === workId) worker.notify()
-      }
+    if (waiting) {
+      this.#wokenByNotify.add(waiting.id)
+      waiting.notify()
+      return
     }
-  }
 
-  #wakeWaiting (workId: string): boolean {
-    const worker = this.getWorkers().find(worker => worker.workId === workId && worker.waiting)
-
-    if (!worker) return false
-
-    this.#wokenByNotify.add(worker.id)
-    worker.notify()
-
-    return true
+    for (const worker of workers) worker.notify()
   }
 
   async subscribe (event: string, name: string): Promise<void> {
