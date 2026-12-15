@@ -198,7 +198,7 @@ class Worker<T = unknown> {
     this.scheduleDeferredWakeup(delayMs)
   }
 
-  // Asleep until its next poll, with nothing yet asking it to fetch sooner.
+  // True while the worker sleeps between polls and nothing has woken it yet.
   get waiting (): boolean {
     return this.loopDelayPromise !== null && !this.beenNotified && !this.stopping
   }
