@@ -12,6 +12,28 @@ async function terminateListener (db: { executeSql: (sql: string) => Promise<unk
   await db.executeSql(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = 'LISTEN "' || ${plans.notifyChannelSql(schema)} || '"'`)
 }
 
+// Counts the fetch statements pg-boss runs for one queue: every fetch ends in the claim UPDATE that
+// increments retry_count.
+function countFetches (boss: PgBoss, queue: string): { fetches: number } {
+  const db = boss.getDb() as { executeSql: (text: string, values?: unknown[]) => Promise<any> }
+  const executeSql = db.executeSql.bind(db)
+  const counts = { fetches: 0 }
+
+  db.executeSql = (text: string, values?: unknown[]) => {
+    if ((text.includes(`'${queue}'`) || values?.[0] === queue) && text.includes('retry_count = CASE WHEN started_on IS NOT NULL THEN retry_count + 1')) {
+      counts.fetches++
+    }
+    return executeSql(text, values)
+  }
+
+  return counts
+}
+
+async function waitFor (condition: () => boolean, timeoutMs = 5000) {
+  const until = Date.now() + timeoutMs
+  while (!condition() && Date.now() < until) await delay(20)
+}
+
 helper.describeListenNotify('listen/notify', function () {
   helper.itPglite('emits a NOTIFY carrying the queue name for an immediate job on a notify-enabled queue', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
@@ -678,5 +700,79 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
 
     expect(processedAt).toBeGreaterThan(0)
     expect(processedAt - startedAt).toBeLessThan(12_000)
+  })
+})
+
+helper.describeListenNotify('listen/notify with localConcurrency', function () {
+  it('a NOTIFY wakes one worker of a localConcurrency work() call instead of all of them', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const counts = countFetches(ctx.boss, queue)
+    let processed = 0
+
+    await ctx.boss.work(queue, { localConcurrency: 5, batchSize: 2, pollingIntervalSeconds: 30 }, async () => { processed++ })
+    await waitFor(() => counts.fetches === 5)
+    await delay(250)
+
+    const start = counts.fetches
+
+    for (let i = 1; i <= 10; i++) {
+      await ctx.boss.send(queue)
+      await waitFor(() => processed === i)
+      await delay(50)
+    }
+
+    expect(processed).toBe(10)
+    expect(counts.fetches - start).toBe(10)
+  })
+
+  it('a worker woken by NOTIFY with a full batch wakes the next one, so a backlog reaches every worker', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    let running = 0
+    let release!: () => void
+    const released = new Promise<void>(resolve => { release = resolve })
+
+    await ctx.boss.work(queue, { localConcurrency: 4, pollingIntervalSeconds: 30 }, async () => {
+      running++
+      await released
+    })
+    await delay(250)
+
+    await ctx.boss.insert(queue, [{}, {}, {}, {}])
+    await waitFor(() => running === 4)
+    release()
+
+    expect(running).toBe(4)
+  })
+
+  it('a NOTIFY while every worker is busy has them fetch again once their batch is done', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    let started = 0
+    let release!: () => void
+    const released = new Promise<void>(resolve => { release = resolve })
+
+    await ctx.boss.work(queue, { localConcurrency: 2, pollingIntervalSeconds: 30 }, async () => {
+      started++
+      if (started <= 2) await released
+    })
+    await delay(250)
+
+    await ctx.boss.insert(queue, [{}, {}])
+    await waitFor(() => started === 2)
+
+    await ctx.boss.send(queue)
+    await delay(250)
+    release()
+
+    await waitFor(() => started === 3)
+    expect(started).toBe(3)
   })
 })
